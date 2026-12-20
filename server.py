@@ -312,6 +312,11 @@ def _make_handler(state: SkydiveState):
                     self._send_json({"ok": True, "text": text})
                     return
 
+                if path == "/ui/show":
+                    state.emit("show_bar")
+                    self._send_json({"ok": True})
+                    return
+
                 if path == "/overlay/toast":
                     text = str(body.get("text", "")).strip()
                     duration = float(body.get("duration", 5.0))
@@ -605,6 +610,10 @@ def _make_handler(state: SkydiveState):
     return SkydiveHandler
 
 
+class _ExclusiveHTTPServer(ThreadingHTTPServer):
+    allow_reuse_address = False
+
+
 class SkydiveHTTPServer:
     """Wrapper running ThreadingHTTPServer in a daemon thread."""
 
@@ -612,7 +621,7 @@ class SkydiveHTTPServer:
         self.state = state
         self.host = host
         self.port = port
-        self._server = ThreadingHTTPServer((host, port), _make_handler(state))
+        self._server = _ExclusiveHTTPServer((host, port), _make_handler(state))
         self._server.daemon_threads = True
         self._thread = threading.Thread(target=self._server.serve_forever, daemon=True, name="SkydiveHTTP")
 

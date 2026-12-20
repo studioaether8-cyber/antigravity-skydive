@@ -1,16 +1,23 @@
-"""Entry point for Antigravity Skydive v2 (PySide6 ChatGPT Skydive capsule replica)."""
+"""Entry point for Antigravity Skydive v2 (PySide6 ChatGPT Skydive capsule replica & portable EXE)."""
 
 from __future__ import annotations
 
 import argparse
+import ctypes
+import importlib.util
+import json
 import os
 import signal
 import sys
+import tempfile
 import threading
+import traceback
+import urllib.request
 
-PROJECT_DIR = os.path.dirname(os.path.abspath(__file__))
-if PROJECT_DIR not in sys.path:
-    sys.path.insert(0, PROJECT_DIR)
+IS_FROZEN = getattr(sys, "frozen", False)
+APP_DIR = os.path.dirname(os.path.abspath(sys.executable)) if IS_FROZEN else os.path.dirname(os.path.abspath(__file__))
+if not IS_FROZEN and APP_DIR not in sys.path:
+    sys.path.insert(0, APP_DIR)
 
 from PySide6.QtCore import QTimer
 from PySide6.QtWidgets import QApplication
@@ -20,6 +27,46 @@ from config import SkydiveConfig
 import overlay_ui
 import server
 import voice_input
+
+
+def _show_error_box(title: str, message: str) -> None:
+    try:
+        ctypes.windll.user32.MessageBoxW(0, str(message), str(title), 0x10)
+    except Exception:
+        pass
+
+
+def _try_wake_existing(port: int) -> bool:
+    """If an Antigravity Skydive instance is already listening on port, show it and return True."""
+    try:
+        req = urllib.request.Request(
+            f"http://127.0.0.1:{port}/ui/show",
+            data=b"{}",
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        with urllib.request.urlopen(req, timeout=1.5) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+            return bool(data.get("ok"))
+    except Exception:
+        return False
+
+
+def _start_http_server(state: server.SkydiveState, preferred_port: int) -> tuple[server.SkydiveHTTPServer | None, int]:
+    """Wake existing Skydive instance if already running on preferred_port; else bind a free local port."""
+    if _try_wake_existing(preferred_port):
+        return None, preferred_port
+    for p in range(preferred_port, preferred_port + 11):
+        try:
+            srv = server.SkydiveHTTPServer(state, host="127.0.0.1", port=p)
+            state.port = p
+            srv.start()
+            return srv, p
+        except OSError:
+            if p == preferred_port and _try_wake_existing(p):
+                return None, p
+            continue
+    raise RuntimeError(f"Не удалось занять локальный порт ({preferred_port}-{preferred_port + 10})")
 
 
 def parse_args() -> argparse.Namespace:
@@ -43,16 +90,27 @@ def parse_args() -> argparse.Namespace:
     return parser.parse_args()
 
 
-def main() -> int:
+def _run() -> int:
     args = parse_args()
     app = QApplication(sys.argv)
     app.setQuitOnLastWindowClosed(False)
     app.setApplicationName("Antigravity Skydive")
 
-    cfg = SkydiveConfig(os.path.join(PROJECT_DIR, "config.json"))
-    backend_mode = agent_bridge.detect_mode()
-    screenshots_dir = os.path.join(PROJECT_DIR, "screenshots")
+    if IS_FROZEN:
+        data_dir = os.path.join(os.environ.get("LOCALAPPDATA", os.path.expanduser("~")), "AntigravitySkydive")
+        os.makedirs(data_dir, exist_ok=True)
+        cfg_path = os.path.join(data_dir, "config.json")
+        screenshots_dir = os.path.join(tempfile.gettempdir(), "AntigravitySkydive", "screenshots")
+    else:
+        cfg_path = os.path.join(APP_DIR, "config.json")
+        screenshots_dir = os.path.join(APP_DIR, "screenshots")
 
+    cfg = SkydiveConfig(cfg_path)
+    has_whisper = importlib.util.find_spec("faster_whisper") is not None
+    if IS_FROZEN and not has_whisper and str(cfg.get("voice_engine", "auto")) in ("auto", "whisper"):
+        cfg.update({"voice_engine": "google"})
+
+    backend_mode = agent_bridge.detect_mode()
     state = server.SkydiveState(
         screenshots_dir=screenshots_dir,
         backend_mode=backend_mode,
@@ -76,15 +134,17 @@ def main() -> int:
         print(f"[Preview saved] {out}", flush=True)
         return 0
 
-    dispatcher = agent_bridge.AgentDispatcher(state, PROJECT_DIR)
+    http_srv, active_port = _start_http_server(state, args.port)
+    if http_srv is None:
+        # Existing instance was woken up cleanly
+        return 0
+
+    dispatcher = agent_bridge.AgentDispatcher(state, APP_DIR)
     recorder = voice_input.VoiceRecorder()
 
-    # Pre-warm local faster-whisper model in background so mic click is instant
-    if str(cfg.get("voice_engine", "auto")) in ("auto", "whisper"):
+    # Pre-warm local faster-whisper model only when available
+    if has_whisper and str(cfg.get("voice_engine", "auto")) in ("auto", "whisper"):
         recorder.warmup(str(cfg.get("voice_model", "small")))
-
-    http_srv = server.SkydiveHTTPServer(state, host="127.0.0.1", port=args.port)
-    http_srv.start()
 
     def handle_submit(prompt: str, model: str, from_voice: bool = False) -> None:
         def _worker() -> None:
@@ -105,9 +165,12 @@ def main() -> int:
         if recorder.is_recording:
             recorder.stop_and_transcribe()
             return
+        engine = str(cfg.get("voice_engine", "auto"))
+        if not has_whisper and engine in ("auto", "whisper"):
+            engine = "google"
         started = recorder.start(
             language=str(cfg.get("voice_lang", "ru-RU")),
-            engine=str(cfg.get("voice_engine", "auto")),
+            engine=engine,
             model_name=str(cfg.get("voice_model", "small")),
             mic_device=str(cfg.get("mic_device", "")),
             on_level=lambda lv: state.emit("voice_level", level=lv),
@@ -165,17 +228,31 @@ def main() -> int:
     sig_timer.timeout.connect(lambda: None)
     sig_timer.start()
 
-    print(
-        f"[Antigravity Skydive v2] Running on http://127.0.0.1:{args.port} "
-        f"(mode={backend_mode}, skydive_mode={cfg.get('mode')}, speed={cfg.get('speed')}, voice={cfg.get('voice_engine')}:{cfg.get('voice_model')})",
-        flush=True,
-    )
+    if not IS_FROZEN:
+        print(
+            f"[Antigravity Skydive v2] Running on http://127.0.0.1:{active_port} "
+            f"(mode={backend_mode}, skydive_mode={cfg.get('mode')}, speed={cfg.get('speed')}, voice={cfg.get('voice_engine')}:{cfg.get('voice_model')})",
+            flush=True,
+        )
 
     try:
         return int(app.exec())
     finally:
         recorder.cancel()
         http_srv.stop()
+
+
+def main() -> int:
+    try:
+        return _run()
+    except Exception as exc:
+        if IS_FROZEN:
+            _show_error_box(
+                "Antigravity Skydive — Ошибка запуска",
+                f"{exc}\n\n{traceback.format_exc()[-600:]}",
+            )
+            return 1
+        raise
 
 
 if __name__ == "__main__":

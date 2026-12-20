@@ -1672,6 +1672,8 @@ class SkydiveBar(QWidget):
         kind = ev.get("event")
         if kind == "toggle_bar":
             self._toggle_visibility()
+        elif kind == "show_bar":
+            self.show_animated()
         elif kind == "kill_switch":
             self._on_stop()
         elif kind == "hotkey_changed":

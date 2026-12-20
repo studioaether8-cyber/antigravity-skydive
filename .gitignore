@@ -4,6 +4,9 @@ __pycache__/
 screenshots/
 config.json
 dist/
+build/
 .venv/
+*.spec
+skydive.ico
 *.log
 .DS_Store
